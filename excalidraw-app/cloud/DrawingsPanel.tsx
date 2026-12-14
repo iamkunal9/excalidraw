@@ -412,9 +412,17 @@ const AiAccess = ({ run }: { run: Run }) => {
 
   const load = useCallback(() => cloudApi.listTokens().then(setTokens), []);
   useEffect(() => {
-    if (open) {
-      run(load);
+    if (!open) {
+      return;
     }
+    run(load);
+    // keeps "last used" current while the section is open
+    const timer = window.setInterval(() => {
+      if (!document.hidden) {
+        load().catch(() => {});
+      }
+    }, 15000);
+    return () => window.clearInterval(timer);
   }, [open, run, load]);
 
   const url = `${window.location.origin}/mcp`;

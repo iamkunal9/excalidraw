@@ -350,6 +350,8 @@
     height: 5rem;
     font-family: var(--ui-font-mono, monospace);
     font-size: 0.7rem;
+    white-space: pre-wrap;
+    word-break: break-all;
     resize: none;
   }
 
