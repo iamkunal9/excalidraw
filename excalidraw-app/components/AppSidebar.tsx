@@ -1,12 +1,41 @@
 import { DefaultSidebar, Sidebar, THEME } from "@excalidraw/excalidraw";
 import {
+  file as drawingsIcon,
   messageCircleIcon,
   presentationIcon,
 } from "@excalidraw/excalidraw/components/icons";
 import { LinkButton } from "@excalidraw/excalidraw/components/LinkButton";
 import { useUIAppState } from "@excalidraw/excalidraw/context/ui-appState";
 
+import { isSelfHosted } from "../cloud/api";
+import { DrawingsPanel } from "../cloud/DrawingsPanel";
+
 import "./AppSidebar.scss";
+
+export const DRAWINGS_SIDEBAR_TAB = "drawings";
+
+/** The self-hosted build's sidebar: the user's drawings next to the library. */
+const SelfHostedSidebar = () => {
+  const { openSidebar } = useUIAppState();
+  return (
+    <DefaultSidebar>
+      <DefaultSidebar.TabTriggers>
+        <Sidebar.TabTrigger
+          tab={DRAWINGS_SIDEBAR_TAB}
+          title="My drawings"
+          style={{
+            opacity: openSidebar?.tab === DRAWINGS_SIDEBAR_TAB ? 1 : 0.4,
+          }}
+        >
+          {drawingsIcon}
+        </Sidebar.TabTrigger>
+      </DefaultSidebar.TabTriggers>
+      <Sidebar.Tab tab={DRAWINGS_SIDEBAR_TAB}>
+        <DrawingsPanel />
+      </Sidebar.Tab>
+    </DefaultSidebar>
+  );
+};
 
 type SidebarPromoCopyProps = {
   text: string;
@@ -66,6 +95,13 @@ const SidebarPromoCopy = (props: SidebarPromoCopyProps) => {
 };
 
 export const AppSidebar = () => {
+  if (isSelfHosted) {
+    return <SelfHostedSidebar />;
+  }
+  return <PromoSidebar />;
+};
+
+const PromoSidebar = () => {
   const { theme, openSidebar } = useUIAppState();
 
   return (

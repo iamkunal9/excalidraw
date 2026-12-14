@@ -1,19 +1,32 @@
-import { loginIcon } from "@excalidraw/excalidraw/components/icons";
+import {
+  file as drawingsIcon,
+  loginIcon,
+} from "@excalidraw/excalidraw/components/icons";
 import { POINTER_EVENTS } from "@excalidraw/common";
 import { useI18n } from "@excalidraw/excalidraw/i18n";
 import { WelcomeScreen } from "@excalidraw/excalidraw/index";
 import React from "react";
 
 import { isExcalidrawPlusSignedUser } from "../app_constants";
+import { isSelfHosted } from "../cloud/api";
 
 export const AppWelcomeScreen: React.FC<{
   onCollabDialogOpen: () => any;
   isCollabEnabled: boolean;
+  onOpenDrawings?: () => void;
 }> = React.memo((props) => {
   const { t } = useI18n();
   let headingContent;
 
-  if (isExcalidrawPlusSignedUser) {
+  if (isSelfHosted) {
+    headingContent = (
+      <>
+        Your drawings are saved to your account.
+        <br />
+        Find them all under My drawings.
+      </>
+    );
+  } else if (isExcalidrawPlusSignedUser) {
     headingContent = t("welcomeScreen.app.center_heading_plus")
       .split(/(Excalidraw\+)/)
       .map((bit, idx) => {
@@ -64,7 +77,16 @@ export const AppWelcomeScreen: React.FC<{
               onSelect={() => props.onCollabDialogOpen()}
             />
           )}
-          {!isExcalidrawPlusSignedUser && (
+          {isSelfHosted && props.onOpenDrawings && (
+            <WelcomeScreen.Center.MenuItem
+              onSelect={props.onOpenDrawings}
+              shortcut={null}
+              icon={drawingsIcon}
+            >
+              My drawings
+            </WelcomeScreen.Center.MenuItem>
+          )}
+          {!isSelfHosted && !isExcalidrawPlusSignedUser && (
             <WelcomeScreen.Center.MenuItemLink
               href={`${
                 import.meta.env.VITE_APP_PLUS_LP

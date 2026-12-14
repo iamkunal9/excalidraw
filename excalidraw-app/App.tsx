@@ -20,6 +20,7 @@ import { ShareableLinkDialog } from "@excalidraw/excalidraw/components/Shareable
 import Trans from "@excalidraw/excalidraw/components/Trans";
 import {
   APP_NAME,
+  DEFAULT_SIDEBAR,
   EVENT,
   VERSION_TIMEOUT,
   debounce,
@@ -148,7 +149,17 @@ import { fontProviders } from "./data/googleFonts";
 import "./index.scss";
 
 import { ExcalidrawPlusPromoBanner } from "./components/ExcalidrawPlusPromoBanner";
-import { AppSidebar } from "./components/AppSidebar";
+import { AppSidebar, DRAWINGS_SIDEBAR_TAB } from "./components/AppSidebar";
+import { isSelfHosted } from "./cloud/api";
+import {
+  adoptStoredDrawingId,
+  flushOnUnload,
+  loadFiles as loadCloudFiles,
+  onSceneChange as onCloudSceneChange,
+  resolveInitialScene,
+  startPolling,
+} from "./cloud/cloudSync";
+import { SaveStatusIndicator } from "./cloud/DrawingsPanel";
 
 import type { CollabAPI } from "./collab/Collab";
 
@@ -377,7 +388,8 @@ const ExcalidrawWrapper = () => {
   const excalidrawAPI = useExcalidrawAPI();
 
   const [errorMessage, setErrorMessage] = useState("");
-  const isCollabDisabled = isRunningInIframe();
+  // the self-hosted build has no collaboration server
+  const isCollabDisabled = isRunningInIframe() || isSelfHosted;
 
   const { editorTheme, appTheme, setAppTheme } = useHandleAppTheme();
 
@@ -532,6 +544,9 @@ const ExcalidrawWrapper = () => {
               ),
             ]);
           });
+        } else if (isInitialLoad && isSelfHosted) {
+          // from this browser, or the server for what it doesn't have
+          loadCloudFiles(excalidrawAPI, data.scene.elements ?? []);
         } else if (isInitialLoad) {
           if (fileIds.length) {
             LocalData.fileStorage
@@ -564,6 +579,12 @@ const ExcalidrawWrapper = () => {
     }
 
     initializeScene({ collabAPI, excalidrawAPI }).then(async (data) => {
+      if (isSelfHosted && !data.isExternalScene) {
+        // the open drawing as saved on the server, unless this browser has
+        // newer changes to it
+        const { scene } = await resolveInitialScene(data.scene);
+        data = { ...data, scene };
+      }
       loadImages(data, /* isInitialLoad */ true);
       initialStatePromiseRef.current.promise.resolve(data.scene);
     });
@@ -607,6 +628,10 @@ const ExcalidrawWrapper = () => {
         if (isBrowserStorageStateNewer(STORAGE_KEYS.VERSION_DATA_STATE)) {
           const localDataState = importFromLocalStorage();
           const username = importUsernameFromLocalStorage();
+          if (isSelfHosted) {
+            // the local copy another tab saved belongs to its open drawing
+            adoptStoredDrawingId();
+          }
           setLangCode(getPreferredLanguage());
           excalidrawAPI.updateScene({
             ...localDataState,
@@ -663,6 +688,9 @@ const ExcalidrawWrapper = () => {
 
     const onUnload = () => {
       LocalData.flushSave();
+      if (isSelfHosted) {
+        flushOnUnload();
+      }
     };
 
     const visibilityChange = (event: FocusEvent | Event) => {
@@ -696,6 +724,13 @@ const ExcalidrawWrapper = () => {
   }, [isCollabDisabled, collabAPI, excalidrawAPI, setLangCode, loadImages]);
 
   useEffect(() => {
+    if (isSelfHosted && excalidrawAPI) {
+      // picks up changes to the open drawing made by others or by AI
+      return startPolling(excalidrawAPI);
+    }
+  }, [excalidrawAPI]);
+
+  useEffect(() => {
     const unloadHandler = (event: BeforeUnloadEvent) => {
       LocalData.flushSave();
 
@@ -727,6 +762,10 @@ const ExcalidrawWrapper = () => {
   ) => {
     if (collabAPI?.isCollaborating()) {
       collabAPI.syncElements(elements);
+    }
+
+    if (isSelfHosted) {
+      onCloudSceneChange(excalidrawAPI, elements, appState, files);
     }
 
     // this check is redundant, but since this is a hot path, it's best
@@ -840,6 +879,14 @@ const ExcalidrawWrapper = () => {
   }, [isCollabAvailable, setShareDialogState]);
 
   const localStorageQuotaExceeded = useAtomValue(localStorageQuotaExceededAtom);
+
+  const onOpenDrawings = useCallback(() => {
+    excalidrawAPI?.toggleSidebar({
+      name: DEFAULT_SIDEBAR.name,
+      tab: DRAWINGS_SIDEBAR_TAB,
+      force: true,
+    });
+  }, [excalidrawAPI]);
 
   const onCollabDialogOpen = useCallback(
     () => setShareDialogState({ isOpen: true, type: "collaborationOnly" }),
@@ -974,31 +1021,33 @@ const ExcalidrawWrapper = () => {
           canvasActions: {
             toggleTheme: true,
             export: {
-              onExportToBackend,
-              renderCustomUI: excalidrawAPI
-                ? (elements, appState, files) => {
-                    return (
-                      <ExportToExcalidrawPlus
-                        elements={elements}
-                        appState={appState}
-                        files={files}
-                        name={excalidrawAPI.getName()}
-                        onError={(error) => {
-                          excalidrawAPI?.updateScene({
-                            appState: {
-                              errorMessage: error.message,
-                            },
-                          });
-                        }}
-                        onSuccess={() => {
-                          excalidrawAPI.updateScene({
-                            appState: { openDialog: null },
-                          });
-                        }}
-                      />
-                    );
-                  }
-                : undefined,
+              // share links and Excalidraw+ live on excalidraw.com's servers
+              onExportToBackend: isSelfHosted ? undefined : onExportToBackend,
+              renderCustomUI:
+                excalidrawAPI && !isSelfHosted
+                  ? (elements, appState, files) => {
+                      return (
+                        <ExportToExcalidrawPlus
+                          elements={elements}
+                          appState={appState}
+                          files={files}
+                          name={excalidrawAPI.getName()}
+                          onError={(error) => {
+                            excalidrawAPI?.updateScene({
+                              appState: {
+                                errorMessage: error.message,
+                              },
+                            });
+                          }}
+                          onSuccess={() => {
+                            excalidrawAPI.updateScene({
+                              appState: { openDialog: null },
+                            });
+                          }}
+                        />
+                      );
+                    }
+                  : undefined,
             },
           },
         }}
@@ -1020,6 +1069,13 @@ const ExcalidrawWrapper = () => {
           }
         }}
       >
+        {isSelfHosted && (
+          <Region area="top-right">
+            <Region.Item mobile="hide">
+              <SaveStatusIndicator />
+            </Region.Item>
+          </Region>
+        )}
         {collabAPI && isCollabAvailable && (
           <Region area="top-right">
             {/* not while collaborating (the collaborator list needs the
@@ -1056,15 +1112,17 @@ const ExcalidrawWrapper = () => {
           isCollabEnabled={isCollabAvailable}
           theme={appTheme}
           refresh={() => forceRefresh((prev) => !prev)}
+          onOpenDrawings={onOpenDrawings}
         />
         <AppWelcomeScreen
           onCollabDialogOpen={onCollabDialogOpen}
           isCollabEnabled={isCollabAvailable}
+          onOpenDrawings={onOpenDrawings}
         />
         <OverwriteConfirmDialog>
           <OverwriteConfirmDialog.Actions.ExportToImage />
           <OverwriteConfirmDialog.Actions.SaveToDisk />
-          {excalidrawAPI && (
+          {excalidrawAPI && !isSelfHosted && (
             <OverwriteConfirmDialog.Action
               title={t("overwriteConfirm.action.excalidrawPlus.title")}
               actionLabel={t("overwriteConfirm.action.excalidrawPlus.button")}
@@ -1270,7 +1328,9 @@ const ExcalidrawWrapper = () => {
                 );
               },
             },
-            ...(isExcalidrawPlusSignedUser
+            ...(isSelfHosted
+              ? []
+              : isExcalidrawPlusSignedUser
               ? [
                   {
                     ...ExcalidrawPlusAppCommand,
@@ -1283,7 +1343,7 @@ const ExcalidrawWrapper = () => {
               label: t("overwriteConfirm.action.excalidrawPlus.button"),
               category: DEFAULT_CATEGORIES.export,
               icon: exportToPlus,
-              predicate: true,
+              predicate: !isSelfHosted,
               keywords: ["plus", "export", "save", "backup"],
               perform: () => {
                 if (excalidrawAPI) {

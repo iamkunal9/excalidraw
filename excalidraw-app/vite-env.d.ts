@@ -23,6 +23,12 @@ interface ImportMetaEnv {
 
   VITE_APP_DISABLE_SENTRY: string;
 
+  // "true" when built for the self-hosted Cloudflare Worker in `cloudflare/`:
+  // drawings are saved to the Worker, and the features that need
+  // excalidraw.com's servers (live collaboration, share links, Excalidraw+)
+  // are turned off
+  VITE_APP_SELF_HOSTED: string;
+
   // Set this flag to false if you want to open the overlay by default
   VITE_APP_COLLAPSE_OVERLAY: string;
 

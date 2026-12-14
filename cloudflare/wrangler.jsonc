@@ -1,0 +1,44 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "excalidraw",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "observability": { "enabled": true },
+
+  // the Excalidraw app, built by `pnpm build:app`
+  "assets": {
+    "directory": "../excalidraw-app/build",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    // every request, the app's files included, goes through the Worker so
+    // it checks the Cloudflare Access sign-in first
+    "run_worker_first": true
+  },
+
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "excalidraw",
+      "database_id": "f41d65e5-38c8-40f6-84dd-50b0e546c694",
+      "migrations_dir": "migrations"
+    }
+  ],
+
+  // also served at this subdomain of the user's zone
+  "routes": [{ "pattern": "draw.iamkunal9.in", "custom_domain": true }],
+
+  // preview URLs aren't behind Access, so they're turned off
+  "workers_dev": true,
+  "preview_urls": false,
+
+  "vars": {
+    // https://<team>.cloudflareaccess.com
+    "ACCESS_TEAM_DOMAIN": "https://fragrant-star-6a36.cloudflareaccess.com",
+    // the Application Audience (AUD) tag of the Worker's Access application
+    // (Worker > Access > Application values)
+    "ACCESS_AUD": "c63bfd3bce8dbda8c0bf540dc0239e6014334f3560617464a8da8f26ea347d5d"
+  }
+  // ALLOWED_EMAILS (comma-separated) is a secret, so the emails stay out of
+  // the repo: `wrangler secret put ALLOWED_EMAILS`. It's a second check
+  // behind the Access policy.
+}
