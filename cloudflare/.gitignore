@@ -1,3 +1,4 @@
 .wrangler
 .dev.vars
 worker-configuration.d.ts
+src/engine/excalidraw.gen.mjs

@@ -19,10 +19,20 @@ Google.
   a save that races someone else's is merged rather than overwriting it.
 - **AI (MCP):** `https://draw.iamkunal9.in/mcp` is an MCP server (streamable
   HTTP) that AI tools reach with a personal token made under My drawings →
-  AI access. It can list, read, create, rename and move drawings, and add
-  shapes or Mermaid diagrams. What AI adds is queued on the drawing, and the
-  app lays it out the next time the drawing is open (within seconds if it's
-  open already).
+  AI access. Four tools, kept few on purpose so they cost the model little
+  context:
+  - `find_drawings`: list, or search names and text inside drawings;
+  - `read_drawing`: a compact summary with layout warnings, per-element
+    details, or the raw `.excalidraw` JSON;
+  - `edit_drawing`: a batch of ops (add, connect, update, delete, mermaid)
+    applied on the server with Excalidraw's own element code
+    (`engine/`, bundled by `scripts/build-engine.mjs`), returning real ids,
+    sizes and warnings. Its description carries the style guide;
+  - `organize`: rename, move, share, folders, and undo of AI edits (a copy
+    is kept before each, in `drawing_versions`).
+
+  Mermaid diagrams are still laid out by the app the next time the drawing
+  is open: parsing them is too heavy for the free plan's 10 ms CPU limit.
 - Live collaboration, share links and Excalidraw+ need excalidraw.com's
   servers, so this build turns them off.
 

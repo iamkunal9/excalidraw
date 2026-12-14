@@ -165,6 +165,18 @@ importers:
         specifier: 6.3.0
         version: 6.3.0
     devDependencies:
+      '@excalidraw/common':
+        specifier: workspace:*
+        version: link:../packages/common
+      '@excalidraw/element':
+        specifier: workspace:*
+        version: link:../packages/element
+      '@excalidraw/excalidraw':
+        specifier: workspace:*
+        version: link:../packages/excalidraw
+      esbuild:
+        specifier: 0.19.10
+        version: 0.19.10
       typescript:
         specifier: 5.9.3
         version: 5.9.3

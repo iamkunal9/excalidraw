@@ -630,3 +630,136 @@ export const userForToken = async (env: Env, token: string) => {
     .run();
   return row.owner;
 };
+
+// -----------------------------------------------------------------------------
+// AI edits: saved with a snapshot of what they replace
+// -----------------------------------------------------------------------------
+
+const KEPT_VERSIONS = 10;
+
+/**
+ * Saves an AI edit if nobody saved since `baseUpdatedAt` (409 otherwise),
+ * keeping the drawing as it was before so it can be undone.
+ */
+export const saveWithSnapshot = async (
+  env: Env,
+  user: string,
+  id: string,
+  data: Scene,
+  baseUpdatedAt: number,
+  actor: string,
+) => {
+  await getDrawing(env, user, id);
+  const text = sceneToText(data);
+  const now = Math.max(Date.now(), baseUpdatedAt + 1);
+  const [, update] = await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO drawing_versions (drawing_id, data, created_at, created_by)
+       SELECT id, data, ?3, ?4 FROM drawings WHERE id = ?1 AND updated_at = ?2`,
+    ).bind(id, baseUpdatedAt, now, actor),
+    env.DB.prepare(
+      "UPDATE drawings SET data = ?, updated_at = ?, updated_by = ? WHERE id = ? AND updated_at = ?",
+    ).bind(text, now, actor, id, baseUpdatedAt),
+    env.DB.prepare(
+      `DELETE FROM drawing_versions WHERE drawing_id = ?1 AND id NOT IN (
+        SELECT id FROM drawing_versions WHERE drawing_id = ?1 ORDER BY id DESC LIMIT ${KEPT_VERSIONS}
+      )`,
+    ).bind(id),
+  ]);
+  if (!update.meta.changes) {
+    throw new HttpError(409, "The drawing changed");
+  }
+  return { updatedAt: now };
+};
+
+/** the latest snapshot, removed so the next undo goes one further back */
+export const popSnapshot = async (env: Env, user: string, id: string) => {
+  await getDrawing(env, user, id);
+  const row = await env.DB.prepare(
+    "SELECT id, data, created_at FROM drawing_versions WHERE drawing_id = ? ORDER BY id DESC LIMIT 1",
+  )
+    .bind(id)
+    .first<{ id: number; data: string; created_at: number }>();
+  if (!row) {
+    return null;
+  }
+  await env.DB.prepare("DELETE FROM drawing_versions WHERE id = ?")
+    .bind(row.id)
+    .run();
+  return { data: JSON.parse(row.data) as Scene, createdAt: row.created_at };
+};
+
+// -----------------------------------------------------------------------------
+// search
+// -----------------------------------------------------------------------------
+
+export type FoundDrawing = DrawingMeta & {
+  elementCount: number;
+  match: string | null;
+};
+
+/**
+ * The user's own and shared drawings, newest first; with `query`, those whose
+ * name or text contains it.
+ */
+export const findDrawings = async (
+  env: Env,
+  user: string,
+  opts: { query?: string; folderId?: string; limit?: number },
+): Promise<FoundDrawing[]> => {
+  const limit = Math.min(Math.max(opts.limit ?? 30, 1), 100);
+  const where = [`(d.owner = ?1 OR ${SHARED_DRAWING})`];
+  const values: unknown[] = [user];
+  if (opts.folderId) {
+    values.push(opts.folderId);
+    where.push(`d.folder_id = ?${values.length}`);
+  }
+  const query = opts.query?.trim();
+  if (query) {
+    values.push(`%${query.replace(/[\\%_]/g, (c) => `\\${c}`)}%`);
+    where.push(
+      `(d.name LIKE ?${values.length} ESCAPE '\\' OR d.data LIKE ?${values.length} ESCAPE '\\')`,
+    );
+  }
+  values.push(limit);
+  const { results } = await env.DB.prepare(
+    `SELECT ${DRAWING_META_COLUMNS},
+       json_array_length(d.data, '$.elements') AS element_count
+       ${query ? ", d.data" : ""}
+     FROM drawings d WHERE ${where.join(" AND ")}
+     ORDER BY d.updated_at DESC LIMIT ?${values.length}`,
+  )
+    .bind(...values)
+    .all<Row>();
+
+  return results.map((row) => {
+    let match: string | null = null;
+    if (query && typeof row.data === "string") {
+      // the first text in the drawing that contains the query
+      const lower = query.toLowerCase();
+      try {
+        const scene = JSON.parse(row.data) as Scene;
+        for (const element of scene.elements as any[]) {
+          const text = element?.isDeleted ? null : element?.text;
+          const at =
+            typeof text === "string" ? text.toLowerCase().indexOf(lower) : -1;
+          if (at >= 0) {
+            const flat = text.replace(/\s+/g, " ");
+            match = `…${flat.slice(
+              Math.max(0, at - 20),
+              at + query.length + 20,
+            )}…`;
+            break;
+          }
+        }
+      } catch {
+        // unreadable data: no snippet
+      }
+    }
+    return {
+      ...toDrawing(row),
+      elementCount: (row.element_count as number) ?? 0,
+      match,
+    };
+  });
+};

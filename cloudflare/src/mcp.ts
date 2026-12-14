@@ -3,30 +3,41 @@
  * tools can read and draw in the user's drawings. Each request carries one of
  * the user's AI tokens (`Authorization: Bearer exd_…`), made in the app.
  *
- * AI can't lay out Excalidraw elements the way the editor does, so what it
- * adds is queued on the drawing (Scene.pending) as simple shapes or a Mermaid
- * diagram, and the app turns them into real elements the next time the
- * drawing is open (within seconds if it's open already).
+ * Four tools on purpose: every tool and description costs the model context,
+ * so one read tool has views, and one edit tool takes a batch of ops.
+ * Responses are compact text rather than pretty JSON for the same reason.
  */
 
+import { applyOps, COLOR_NAMES, MAX_OPS, OpError } from "./drawing/edit";
+import {
+  elementsView,
+  jsonView,
+  shortIdFor,
+  summaryView,
+} from "./drawing/describe";
 import { allowedEmails, HttpError, json, readJSON } from "./http";
 import {
-  addPending,
   createDrawing,
   createFolder,
-  listOwnDrawings,
+  createShare,
+  deleteFolder,
+  deleteShare,
+  findDrawings,
   listOwnFolders,
   listShared,
+  listShares,
+  popSnapshot,
   readDrawing,
+  renameFolder,
+  saveWithSnapshot,
   updateDrawing,
   userForToken,
 } from "./store";
 
-import type { PendingOp } from "./store";
+import type { Op } from "./drawing/edit";
+import type { Scene } from "./store";
 
 const PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
-const MAX_ELEMENTS = 300;
-const MAX_MERMAID = 20_000;
 
 type JsonRpcRequest = {
   jsonrpc: "2.0";
@@ -35,350 +46,570 @@ type JsonRpcRequest = {
   params?: Record<string, any>;
 };
 
-const SHAPE_TYPES = [
-  "rectangle",
-  "ellipse",
-  "diamond",
-  "text",
-  "arrow",
-  "line",
-] as const;
+const INSTRUCTIONS =
+  "The user's own saved Excalidraw drawings, also open in their browser app. Use for diagrams, flowcharts, architecture sketches and whiteboards they want to keep and edit. Flow: find_drawings → read_drawing (summary first; you need ids to edit) → edit_drawing (several ops in one call). edit_drawing returns ids, sizes and warnings, so don't re-read after editing; fix warnings with another edit. Changes show in the open app within about 5 seconds.";
 
-const elementsSchema = {
-  type: "array",
-  maxItems: MAX_ELEMENTS,
-  description:
-    "Shapes to add, as Excalidraw element skeletons. Coordinates are in pixels, x to the right and y down; a typical box is 160x80. They're placed below what's already in the drawing, keeping their positions relative to each other.",
-  items: {
-    type: "object",
-    required: ["type"],
-    properties: {
-      type: { type: "string", enum: SHAPE_TYPES },
-      id: {
-        type: "string",
-        description: "Your own id, so arrows can point at this shape",
-      },
-      x: { type: "number" },
-      y: { type: "number" },
-      width: { type: "number" },
-      height: { type: "number" },
-      text: { type: "string", description: "For type text: the text" },
-      label: {
-        type: "object",
-        description: "Text inside a shape or on an arrow",
-        properties: { text: { type: "string" } },
-        required: ["text"],
-      },
-      start: {
-        type: "object",
-        description: "For arrows: the shape it starts at",
-        properties: { id: { type: "string" } },
-      },
-      end: {
-        type: "object",
-        description: "For arrows: the shape it points to",
-        properties: { id: { type: "string" } },
-      },
-      points: {
-        type: "array",
-        description:
-          "For arrows and lines without start/end: points relative to x,y, e.g. [[0,0],[200,0]]",
-        items: { type: "array", items: { type: "number" } },
-      },
-      strokeColor: { type: "string", description: "e.g. #1e1e1e" },
-      backgroundColor: { type: "string", description: "e.g. #a5d8ff" },
-      fillStyle: { type: "string", enum: ["solid", "hachure", "cross-hatch"] },
-      fontSize: { type: "number" },
-    },
-  },
-};
+const EDIT_DESCRIPTION = `Creates a drawing or changes one, in one atomic call. ops run in order and may use ids made by earlier ops. Returns final ids, positions, sizes and layout warnings.
 
-const mermaidSchema = {
-  type: "string",
-  description:
-    "A Mermaid diagram definition (flowchart, sequenceDiagram, classDiagram, …), turned into editable shapes. Usually the easiest way to draw a diagram.",
-};
+Ops
+- add: {op, type, id?, text?, x?, y?, w?, h?, place?, color?, frame?, style?}. type: rectangle (default), ellipse, diamond, text, sticky, frame, line
+- connect: {op, from, to, text?, id?, elbow?, heads?, color?, style?}: an arrow attached to both shapes
+- update: {op, id | ids, text?, x?, y?, dx?, dy?, w?, h?, place?, color?, frame?, style?}
+- delete: {op, ids}: also removes their labels and attached arrows
+- mermaid: {op, definition}: a flowchart/sequence/class/ER/state diagram as editable shapes, laid out below the drawing when it's next open in the app (ids not known until then)
+
+Ids: give your own short ids on add (e.g. "api") to refer to them later; existing elements can be referred to by id, a 4+ character id prefix, or their exact text.
+
+Position: x,y are absolute canvas px, y down. Or place: {below | right_of | above | left_of: id, gap?, align?: start|center|end}. With neither, a shape goes right of the previous one in this call; the first goes below everything in the drawing.
+
+Style. Defaults are good, so set little: 200×80 rounded boxes, 20px hand-drawn text, black outline.
+- Text wraps to the shape's width and the shape grows taller. About 18 characters fit per line in a 200px box. A diamond fits half that and an ellipse about 70%, so make them wider (diamond 240×140).
+- Font sizes: 16 small, 20 body, 28 heading, 36 title. Titles are standalone text, not boxes.
+- color (${COLOR_NAMES.join(
+  ", ",
+)}): one name sets outline and pale fill. Use 2 to 4 colors, for meaning.
+- Spacing: gap 80 between shapes, 180 or more where an arrow has a label. Give peers the same size; flow left to right or top to bottom.
+- frame: a titled region. Add type "frame" with text (title) and ids (children), or set frame on a shape. Frames grow to fit their children.
+- sticky: a 250×250 note for comments; its text shrinks to fit.
+- style, rarely: {strokeStyle: dashed|dotted, strokeWidth: 1|2|4, fill: solid|hachure|cross-hatch, sharp: true, opacity: 0-100, roughness: 0|1|2, fontSize, textAlign, strokeColor, backgroundColor}.
+- Use mermaid for a standard diagram of 8+ nodes. Use ops to place things precisely or to change what exists.`;
 
 const TOOLS = [
   {
-    name: "list_drawings",
+    name: "find_drawings",
     description:
-      "Lists the user's folders and drawings, and the ones others shared with them.",
-    inputSchema: { type: "object", properties: {} },
-  },
-  {
-    name: "get_drawing",
-    description:
-      "Reads a drawing: its name, folder, and a summary of every shape (type, position, size, text, colors, what arrows connect).",
+      "Lists the user's folders and drawings (own and shared with them), newest first. With query, searches drawing names and the text inside drawings.",
     inputSchema: {
       type: "object",
-      required: ["drawing_id"],
-      properties: { drawing_id: { type: "string" } },
+      properties: {
+        query: { type: "string" },
+        folder_id: { type: "string" },
+        limit: { type: "integer", default: 30, maximum: 100 },
+      },
+    },
+    annotations: {
+      title: "Find drawings",
+      readOnlyHint: true,
+      openWorldHint: false,
     },
   },
   {
-    name: "create_drawing",
+    name: "read_drawing",
     description:
-      "Creates a drawing, optionally in a folder and with shapes or a Mermaid diagram in it. Returns its id.",
+      'Reads one drawing. view: "summary" (default: shapes with ids and text, connections, frames, layout warnings), "elements" (adds position, size and style per element; 100 per page from offset), "json" (the raw .excalidraw file). ids limits summary/elements to those elements.',
     inputSchema: {
       type: "object",
-      required: ["name"],
+      required: ["drawing_id"],
       properties: {
+        drawing_id: { type: "string" },
+        view: { enum: ["summary", "elements", "json"], default: "summary" },
+        ids: { type: "array", items: { type: "string" } },
+        offset: { type: "integer", default: 0 },
+      },
+    },
+    annotations: {
+      title: "Read drawing",
+      readOnlyHint: true,
+      openWorldHint: false,
+    },
+  },
+  {
+    name: "edit_drawing",
+    description: EDIT_DESCRIPTION,
+    inputSchema: {
+      type: "object",
+      required: ["ops"],
+      properties: {
+        drawing_id: {
+          type: "string",
+          description: "Omit to create a drawing (give name).",
+        },
         name: { type: "string" },
         folder_id: { type: "string" },
-        elements: elementsSchema,
-        mermaid: mermaidSchema,
+        ops: {
+          type: "array",
+          minItems: 1,
+          maxItems: MAX_OPS,
+          items: {
+            type: "object",
+            required: ["op"],
+            properties: {
+              op: { enum: ["add", "connect", "update", "delete", "mermaid"] },
+              id: { type: "string" },
+              ids: { type: "array", items: { type: "string" } },
+              type: {
+                enum: [
+                  "rectangle",
+                  "ellipse",
+                  "diamond",
+                  "text",
+                  "sticky",
+                  "frame",
+                  "line",
+                ],
+              },
+              text: { type: "string" },
+              x: { type: "number" },
+              y: { type: "number" },
+              w: { type: "number" },
+              h: { type: "number" },
+              dx: { type: "number" },
+              dy: { type: "number" },
+              place: {
+                type: "object",
+                properties: {
+                  below: { type: "string" },
+                  right_of: { type: "string" },
+                  above: { type: "string" },
+                  left_of: { type: "string" },
+                  gap: { type: "number" },
+                  align: { enum: ["start", "center", "end"] },
+                },
+              },
+              from: { type: "string" },
+              to: { type: "string" },
+              elbow: { type: "boolean" },
+              heads: { enum: ["end", "both", "none"] },
+              color: { enum: COLOR_NAMES },
+              frame: { type: ["string", "null"] },
+              style: { type: "object" },
+              definition: { type: "string" },
+            },
+          },
+        },
       },
     },
+    annotations: {
+      title: "Draw / edit",
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
   },
   {
-    name: "add_to_drawing",
+    name: "organize",
     description:
-      "Adds shapes and/or a Mermaid diagram to an existing drawing, below what's there.",
+      'Changes a folder or drawing. type "drawing" with id: rename (name), move (folder_id; null for top level), share (share_with: the full list of emails; [] stops sharing), undo (revert: true restores the drawing as it was before the last AI edit; repeat to go further back). type "folder": with no id creates one (name); with id: rename (name), share (share_with), delete (delete: true; its drawings move to the top level).',
     inputSchema: {
       type: "object",
-      required: ["drawing_id"],
+      required: ["type"],
       properties: {
-        drawing_id: { type: "string" },
-        elements: elementsSchema,
-        mermaid: mermaidSchema,
-      },
-    },
-  },
-  {
-    name: "create_folder",
-    description: "Creates a folder. Returns its id.",
-    inputSchema: {
-      type: "object",
-      required: ["name"],
-      properties: { name: { type: "string" } },
-    },
-  },
-  {
-    name: "rename_drawing",
-    description: "Renames a drawing.",
-    inputSchema: {
-      type: "object",
-      required: ["drawing_id", "name"],
-      properties: { drawing_id: { type: "string" }, name: { type: "string" } },
-    },
-  },
-  {
-    name: "move_drawing",
-    description:
-      "Moves one of the user's own drawings into a folder, or out of any folder with folder_id null.",
-    inputSchema: {
-      type: "object",
-      required: ["drawing_id", "folder_id"],
-      properties: {
-        drawing_id: { type: "string" },
+        type: { enum: ["drawing", "folder"] },
+        id: { type: "string" },
+        name: { type: "string" },
         folder_id: { type: ["string", "null"] },
+        share_with: { type: "array", items: { type: "string" } },
+        revert: { type: "boolean" },
+        delete: { type: "boolean" },
       },
+    },
+    annotations: {
+      title: "Organize",
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false,
     },
   },
 ];
 
 class ToolError extends Error {}
 
-const opId = () => `ai-${crypto.randomUUID().slice(0, 8)}`;
-
 const asString = (value: unknown, name: string) => {
   if (typeof value !== "string" || !value.trim()) {
     throw new ToolError(`${name} is required`);
   }
-  return value;
+  return value.trim();
 };
 
-const pendingOps = (args: Record<string, unknown>): PendingOp[] => {
-  const ops: PendingOp[] = [];
-  if (args.elements !== undefined) {
-    if (!Array.isArray(args.elements)) {
-      throw new ToolError("elements must be an array");
+const day = (at: number) => new Date(at).toISOString().slice(0, 10);
+
+// -----------------------------------------------------------------------------
+// tools
+// -----------------------------------------------------------------------------
+
+const findTool = async (env: Env, user: string, args: Record<string, any>) => {
+  const [folders, shared, drawings] = await Promise.all([
+    listOwnFolders(env, user),
+    listShared(env, user),
+    findDrawings(env, user, {
+      query: typeof args.query === "string" ? args.query : undefined,
+      folderId: typeof args.folder_id === "string" ? args.folder_id : undefined,
+      limit: typeof args.limit === "number" ? args.limit : undefined,
+    }),
+  ]);
+  const allFolders = [...folders, ...shared.folders];
+  const folderName = new Map(allFolders.map((f) => [f.id, f.name]));
+  const lines: string[] = [];
+  if (allFolders.length) {
+    lines.push(
+      `folders: ${allFolders
+        .map(
+          (f) =>
+            `${f.id.slice(0, 8)} "${f.name}"${
+              f.owner !== user ? ` (shared by ${f.owner})` : ""
+            }`,
+        )
+        .join(" | ")}`,
+    );
+  }
+  lines.push(
+    `drawings (${drawings.length}${
+      args.query ? ` matching "${args.query}"` : ""
+    }, newest first):`,
+  );
+  for (const d of drawings) {
+    lines.push(
+      `${d.id.slice(0, 8)} "${d.name}"${
+        d.folderId
+          ? ` in ${folderName.get(d.folderId) ?? d.folderId.slice(0, 8)}`
+          : ""
+      } · ${day(d.updatedAt)} · ${d.elementCount} elements${
+        d.owner !== user ? ` · shared by ${d.owner}` : ""
+      }${d.match ? ` · match: "${d.match}"` : ""}`,
+    );
+  }
+  if (!drawings.length) {
+    lines.push("(none)");
+  }
+  return lines.join("\n");
+};
+
+/** finds a drawing by full id or an 8-character prefix as find_drawings shows */
+const resolveDrawingId = async (env: Env, user: string, ref: unknown) => {
+  const id = asString(ref, "drawing_id");
+  if (id.length >= 32) {
+    return id;
+  }
+  const matches = (await findDrawings(env, user, { limit: 100 })).filter((d) =>
+    d.id.startsWith(id),
+  );
+  if (matches.length !== 1) {
+    throw new ToolError(
+      matches.length
+        ? `drawing id "${id}" is ambiguous`
+        : `no drawing "${id}" (use find_drawings)`,
+    );
+  }
+  return matches[0].id;
+};
+
+const resolveFolderId = async (env: Env, user: string, ref: unknown) => {
+  if (ref === null || ref === undefined) {
+    return null;
+  }
+  const id = asString(ref, "folder_id");
+  const folders = [
+    ...(await listOwnFolders(env, user)),
+    ...(await listShared(env, user)).folders,
+  ];
+  const match = folders.filter((f) => f.id === id || f.id.startsWith(id));
+  if (match.length !== 1) {
+    throw new ToolError(`no folder "${id}" (use find_drawings)`);
+  }
+  return match[0].id;
+};
+
+const readTool = async (env: Env, user: string, args: Record<string, any>) => {
+  const id = await resolveDrawingId(env, user, args.drawing_id);
+  const drawing = await readDrawing(env, user, id);
+  const elements = drawing.data.elements as any[];
+  const ids = Array.isArray(args.ids) ? (args.ids as string[]) : undefined;
+  switch (args.view ?? "summary") {
+    case "summary":
+      return summaryView(
+        drawing,
+        elements,
+        drawing.data.pending?.length ?? 0,
+        ids,
+      );
+    case "elements":
+      return elementsView(elements, Number(args.offset) || 0, ids);
+    case "json":
+      return jsonView(drawing.data as any);
+  }
+  throw new ToolError('view is "summary", "elements" or "json"');
+};
+
+const editTool = async (env: Env, user: string, args: Record<string, any>) => {
+  const actor = `mcp:${user}`;
+  const ops = args.ops as Op[];
+  if (!Array.isArray(ops) || !ops.length) {
+    throw new ToolError("ops must be a non-empty list");
+  }
+
+  let id: string;
+  let created = false;
+  if (args.drawing_id) {
+    id = await resolveDrawingId(env, user, args.drawing_id);
+  } else {
+    // a mistake in the ops shouldn't leave an empty drawing behind
+    applyOps([], ops);
+    const drawing = await createDrawing(
+      env,
+      user,
+      {
+        name: asString(args.name, "name (or drawing_id)"),
+        folderId: await resolveFolderId(env, user, args.folder_id),
+      },
+      actor,
+    );
+    id = drawing.id;
+    created = true;
+  }
+
+  // re-applied on a fresh copy if someone saves in between
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const drawing = await readDrawing(env, user, id);
+    const result = applyOps(drawing.data.elements as any[], ops);
+    const data: Scene = {
+      ...drawing.data,
+      elements: result.elements,
+      pending: [...(drawing.data.pending ?? []), ...result.pending],
+    };
+    try {
+      await saveWithSnapshot(env, user, id, data, drawing.updatedAt, actor);
+    } catch (error) {
+      if (error instanceof HttpError && error.status === 409) {
+        continue;
+      }
+      throw error;
     }
-    if (args.elements.length > MAX_ELEMENTS) {
-      throw new ToolError(`at most ${MAX_ELEMENTS} elements at a time`);
+
+    const live = result.elements.filter((e) => !e.isDeleted);
+    const byId = new Map(live.map((e) => [e.id, e]));
+    const short = (eid: string) => shortIdFor(eid, live);
+    const describe = (eid: string) => {
+      const e = byId.get(eid);
+      if (!e || (e.type === "text" && e.containerId)) {
+        return null;
+      }
+      if (e.type === "arrow") {
+        return `${short(eid)} arrow ${
+          e.startBinding ? short(e.startBinding.elementId) : "·"
+        }→${e.endBinding ? short(e.endBinding.elementId) : "·"}`;
+      }
+      return `${short(eid)} ${
+        e.type === "stickynote" ? "sticky" : e.type
+      } ${Math.round(e.x)},${Math.round(e.y)} ${Math.round(
+        e.width,
+      )}×${Math.round(e.height)}`;
+    };
+    const added = result.added.map(describe).filter(Boolean);
+    const updated = result.updated.map(describe).filter(Boolean);
+    const lines = [
+      `ok ${id.slice(0, 8)} "${drawing.name}"${created ? " (new)" : ""}: ${
+        added.length
+      } added, ${updated.length} updated, ${
+        result.deleted.filter(
+          (d) => !result.elements.find((e) => e.id === d)?.containerId,
+        ).length
+      } deleted${
+        result.pending.length ? `, ${result.pending.length} Mermaid queued` : ""
+      }`,
+    ];
+    if (added.length) {
+      lines.push(`added: ${added.join(" | ")}`);
     }
-    for (const element of args.elements) {
-      if (
-        !element ||
-        typeof element !== "object" ||
-        !SHAPE_TYPES.includes((element as { type?: any }).type)
-      ) {
-        throw new ToolError(
-          `every element needs a type: one of ${SHAPE_TYPES.join(", ")}`,
-        );
+    if (updated.length) {
+      lines.push(`updated: ${updated.join(" | ")}`);
+    }
+    if (result.pending.length) {
+      lines.push(
+        "mermaid: laid out below the drawing when it's next open in the app; read it after that for its ids",
+      );
+    }
+    lines.push(
+      result.warnings.length
+        ? `warnings: ${result.warnings.join(" | ")}`
+        : "warnings: none",
+    );
+    return lines.join("\n");
+  }
+  throw new ToolError("the drawing keeps changing; try again");
+};
+
+const syncShares = async (
+  env: Env,
+  user: string,
+  type: "folder" | "drawing",
+  id: string,
+  emails: unknown,
+) => {
+  if (!Array.isArray(emails)) {
+    throw new ToolError("share_with must be a list of emails");
+  }
+  const wanted = new Set(
+    emails.map((e) => String(e).trim().toLowerCase()).filter(Boolean),
+  );
+  const current = await listShares(env, user, type, id);
+  for (const share of current) {
+    if (!wanted.has(share.sharedWith)) {
+      await deleteShare(env, user, share.id);
+    }
+  }
+  const have = new Set(current.map((s) => s.sharedWith));
+  for (const email of wanted) {
+    if (!have.has(email)) {
+      await createShare(env, user, { type, id, email });
+    }
+  }
+  return wanted.size ? `shared with ${[...wanted].join(", ")}` : "not shared";
+};
+
+/** writes a snapshot back with versions above the current ones, so open apps take it */
+const revertDrawing = async (env: Env, user: string, id: string) => {
+  const snapshot = await popSnapshot(env, user, id);
+  if (!snapshot) {
+    throw new ToolError("no earlier AI edit to undo");
+  }
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const drawing = await readDrawing(env, user, id);
+    const current = new Map(
+      (drawing.data.elements as any[]).map((e) => [e.id, e]),
+    );
+    const restored = (snapshot.data.elements as any[]).map((e) => ({
+      ...e,
+      version: Math.max(e.version ?? 1, current.get(e.id)?.version ?? 0) + 1,
+      versionNonce: Math.floor(Math.random() * 2 ** 31),
+      updated: Date.now(),
+    }));
+    const restoredIds = new Set(restored.map((e) => e.id));
+    for (const e of current.values()) {
+      if (!restoredIds.has(e.id)) {
+        // added after the snapshot: deleted, so open apps drop it too
+        restored.push({
+          ...e,
+          isDeleted: true,
+          version: (e.version ?? 1) + 1,
+          updated: Date.now(),
+        });
       }
     }
-    if (args.elements.length) {
-      ops.push({ id: opId(), kind: "elements", elements: args.elements });
+    try {
+      await updateDrawing(
+        env,
+        user,
+        id,
+        {
+          data: { ...snapshot.data, elements: restored },
+          baseUpdatedAt: drawing.updatedAt,
+        },
+        `mcp:${user}`,
+      );
+      return `ok: restored as of ${new Date(snapshot.createdAt)
+        .toISOString()
+        .slice(0, 16)}`;
+    } catch (error) {
+      if (!(error instanceof HttpError && error.status === 409)) {
+        throw error;
+      }
     }
   }
-  if (args.mermaid !== undefined) {
-    if (typeof args.mermaid !== "string" || !args.mermaid.trim()) {
-      throw new ToolError("mermaid must be a non-empty string");
-    }
-    if (args.mermaid.length > MAX_MERMAID) {
-      throw new ToolError("mermaid definition is too long");
-    }
-    ops.push({ id: opId(), kind: "mermaid", definition: args.mermaid });
-  }
-  return ops;
+  throw new ToolError("the drawing keeps changing; try again");
 };
 
-/** a compact, AI-readable view of a drawing's elements */
-const summarize = (elements: any[]) => {
-  const live = elements.filter((e) => e && !e.isDeleted);
-  const textById = new Map<string, string>();
-  for (const e of live) {
-    if (e.type === "text" && e.containerId) {
-      textById.set(e.containerId, e.text);
+const organizeTool = async (
+  env: Env,
+  user: string,
+  args: Record<string, any>,
+) => {
+  const done: string[] = [];
+  if (args.type === "folder") {
+    if (!args.id) {
+      const folder = await createFolder(env, user, asString(args.name, "name"));
+      done.push(`created folder ${folder.id.slice(0, 8)} "${folder.name}"`);
+      if (args.share_with) {
+        done.push(
+          await syncShares(env, user, "folder", folder.id, args.share_with),
+        );
+      }
+      return `ok ${done.join(" · ")}`;
     }
+    const id = (await resolveFolderId(env, user, args.id))!;
+    if (args.delete) {
+      await deleteFolder(env, user, id);
+      return `ok deleted folder ${id.slice(
+        0,
+        8,
+      )}; its drawings moved to the top level`;
+    }
+    if (args.name !== undefined) {
+      await renameFolder(env, user, id, asString(args.name, "name"));
+      done.push(`renamed to "${args.name}"`);
+    }
+    if (args.share_with !== undefined) {
+      done.push(await syncShares(env, user, "folder", id, args.share_with));
+    }
+    if (!done.length) {
+      throw new ToolError("nothing to change: give name, share_with or delete");
+    }
+    return `ok folder ${id.slice(0, 8)} · ${done.join(" · ")}`;
   }
-  const round = (n: unknown) =>
-    typeof n === "number" ? Math.round(n) : undefined;
-  return live
-    .filter((e) => !(e.type === "text" && e.containerId))
-    .slice(0, 1000)
-    .map((e) => ({
-      id: e.id,
-      type: e.type,
-      x: round(e.x),
-      y: round(e.y),
-      width: round(e.width),
-      height: round(e.height),
-      text: e.type === "text" ? e.text : textById.get(e.id),
-      strokeColor: e.strokeColor,
-      backgroundColor:
-        e.backgroundColor === "transparent" ? undefined : e.backgroundColor,
-      from: e.startBinding?.elementId,
-      to: e.endBinding?.elementId,
-      frame: e.frameId ?? undefined,
-    }));
+
+  if (args.type !== "drawing") {
+    throw new ToolError('type is "drawing" or "folder"');
+  }
+  const id = await resolveDrawingId(env, user, args.id);
+  if (args.delete) {
+    throw new ToolError("drawings can only be deleted in the app");
+  }
+  if (args.revert) {
+    return revertDrawing(env, user, id);
+  }
+  if (args.name !== undefined) {
+    await updateDrawing(
+      env,
+      user,
+      id,
+      { name: asString(args.name, "name") },
+      `mcp:${user}`,
+    );
+    done.push(`renamed to "${args.name}"`);
+  }
+  if ("folder_id" in args) {
+    const folderId = await resolveFolderId(env, user, args.folder_id);
+    await updateDrawing(env, user, id, { folderId }, `mcp:${user}`);
+    done.push(
+      folderId
+        ? `moved to folder ${folderId.slice(0, 8)}`
+        : "moved to the top level",
+    );
+  }
+  if (args.share_with !== undefined) {
+    done.push(await syncShares(env, user, "drawing", id, args.share_with));
+  }
+  if (!done.length) {
+    throw new ToolError(
+      "nothing to change: give name, folder_id, share_with or revert",
+    );
+  }
+  return `ok drawing ${id.slice(0, 8)} · ${done.join(" · ")}`;
 };
 
 const callTool = async (
   env: Env,
   user: string,
   name: string,
-  args: Record<string, unknown>,
-): Promise<unknown> => {
-  const actor = `mcp:${user}`;
+  args: Record<string, any>,
+): Promise<string> => {
   switch (name) {
-    case "list_drawings": {
-      const [folders, drawings, shared] = await Promise.all([
-        listOwnFolders(env, user),
-        listOwnDrawings(env, user),
-        listShared(env, user),
-      ]);
-      const slim = (d: {
-        id: string;
-        name: string;
-        folderId: string | null;
-        updatedAt: number;
-      }) => ({
-        id: d.id,
-        name: d.name,
-        folder_id: d.folderId,
-        updated_at: new Date(d.updatedAt).toISOString(),
-      });
-      return {
-        folders: folders.map((f) => ({ id: f.id, name: f.name })),
-        drawings: drawings.map(slim),
-        shared_with_me: {
-          folders: shared.folders.map((f) => ({
-            id: f.id,
-            name: f.name,
-            owner: f.owner,
-          })),
-          drawings: shared.drawings.map((d) => ({
-            ...slim(d),
-            owner: d.owner,
-          })),
-        },
-      };
-    }
-    case "get_drawing": {
-      const drawing = await readDrawing(
-        env,
-        user,
-        asString(args.drawing_id, "drawing_id"),
-      );
-      return {
-        id: drawing.id,
-        name: drawing.name,
-        folder_id: drawing.folderId,
-        owner: drawing.owner,
-        updated_at: new Date(drawing.updatedAt).toISOString(),
-        elements: summarize(drawing.data.elements),
-        not_laid_out_yet: drawing.data.pending?.length
-          ? {
-              note: "Added by AI and waiting for the app to open the drawing and lay them out.",
-              additions: drawing.data.pending,
-            }
-          : undefined,
-      };
-    }
-    case "create_drawing": {
-      const ops = pendingOps(args);
-      const drawing = await createDrawing(
-        env,
-        user,
-        {
-          name: asString(args.name, "name"),
-          folderId: args.folder_id ?? null,
-          data: { elements: [], appState: {}, pending: ops },
-        },
-        actor,
-      );
-      return {
-        id: drawing.id,
-        name: drawing.name,
-        note: ops.length
-          ? "Created. The shapes appear when the drawing is opened in the app."
-          : "Created.",
-      };
-    }
-    case "add_to_drawing": {
-      const id = asString(args.drawing_id, "drawing_id");
-      const ops = pendingOps(args);
-      if (!ops.length) {
-        throw new ToolError("give elements and/or mermaid");
-      }
-      for (const op of ops) {
-        await addPending(env, user, id, op, actor);
-      }
-      return {
-        ok: true,
-        note: "Added. If the drawing is open in the app it shows up within a few seconds; otherwise when it's next opened.",
-      };
-    }
-    case "create_folder": {
-      const folder = await createFolder(env, user, asString(args.name, "name"));
-      return { id: folder.id, name: folder.name };
-    }
-    case "rename_drawing": {
-      await updateDrawing(
-        env,
-        user,
-        asString(args.drawing_id, "drawing_id"),
-        { name: asString(args.name, "name") },
-        actor,
-      );
-      return { ok: true };
-    }
-    case "move_drawing": {
-      await updateDrawing(
-        env,
-        user,
-        asString(args.drawing_id, "drawing_id"),
-        { folderId: args.folder_id ?? null },
-        actor,
-      );
-      return { ok: true };
-    }
+    case "find_drawings":
+      return findTool(env, user, args);
+    case "read_drawing":
+      return readTool(env, user, args);
+    case "edit_drawing":
+      return editTool(env, user, args);
+    case "organize":
+      return organizeTool(env, user, args);
   }
   throw new ToolError(`Unknown tool: ${name}`);
 };
+
+// -----------------------------------------------------------------------------
+// JSON-RPC
+// -----------------------------------------------------------------------------
 
 const handleMessage = async (
   env: Env,
@@ -416,9 +647,8 @@ const handleMessage = async (
           ? requested
           : PROTOCOL_VERSIONS[0],
         capabilities: { tools: { listChanged: false } },
-        serverInfo: { name: "excalidraw", version: "1.0.0" },
-        instructions:
-          "The user's Excalidraw drawings. Use list_drawings to find drawings, get_drawing to read one, and create_drawing / add_to_drawing to draw. For diagrams, prefer the mermaid argument; use elements for free-form layouts.",
+        serverInfo: { name: "excalidraw", version: "2.0.0" },
+        instructions: INSTRUCTIONS,
       });
     }
     case "ping":
@@ -427,14 +657,16 @@ const handleMessage = async (
       return reply({ tools: TOOLS });
     case "tools/call": {
       const name = message.params?.name;
-      const args = (message.params?.arguments ?? {}) as Record<string, unknown>;
+      const args = (message.params?.arguments ?? {}) as Record<string, any>;
       try {
-        const result = await callTool(env, user, String(name), args);
-        return reply({
-          content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
-        });
+        const text = await callTool(env, user, String(name), args);
+        return reply({ content: [{ type: "text", text }] });
       } catch (e) {
-        if (e instanceof ToolError || e instanceof HttpError) {
+        if (
+          e instanceof ToolError ||
+          e instanceof HttpError ||
+          e instanceof OpError
+        ) {
           return reply({
             content: [{ type: "text", text: e.message }],
             isError: true,
@@ -481,9 +713,14 @@ export const handleMcp = async (request: Request, env: Env) => {
     2_000_000,
   );
   if (Array.isArray(body)) {
-    const replies = (
-      await Promise.all(body.map((m) => handleMessage(env, user, m)))
-    ).filter(Boolean);
+    // one at a time: two edits to one drawing mustn't race
+    const replies = [];
+    for (const message of body) {
+      const response = await handleMessage(env, user, message);
+      if (response) {
+        replies.push(response);
+      }
+    }
     return replies.length ? json(replies) : new Response(null, { status: 202 });
   }
   const response = await handleMessage(env, user, body);
