@@ -5,11 +5,15 @@
  */
 
 import { allowedEmails, HttpError } from "./http";
+import { decodeScene, encodeScene } from "./scene";
 
-// D1 can't store a value bigger than 2 MB, so neither a drawing's scene nor
-// one image can go past it
-export const MAX_SCENE_BYTES = 1_900_000;
+import type { StoredScene } from "./scene";
+
+// D1 can't store a value bigger than 2 MB, so one image can't go past it
+// (scenes are compressed, see scene.ts)
 export const MAX_FILE_BYTES = 2_000_000;
+/** a scene sent as plain JSON; the app sends big ones gzipped instead */
+export const MAX_JSON_SCENE_BYTES = 1_900_000;
 
 export type Access = "owner" | "shared";
 
@@ -80,31 +84,12 @@ export const cleanName = (name: unknown, fallback: string) => {
   return trimmed || fallback;
 };
 
-export const sceneToText = (data: unknown) => {
-  if (!data || typeof data !== "object" || Array.isArray(data)) {
-    throw new HttpError(400, "Invalid drawing data");
-  }
-  const scene = data as Scene;
-  if (!Array.isArray(scene.elements)) {
-    throw new HttpError(400, "Invalid drawing data");
-  }
-  const text = JSON.stringify({
-    elements: scene.elements,
-    appState:
-      scene.appState && typeof scene.appState === "object"
-        ? scene.appState
-        : {},
-    ...(scene.pending?.length ? { pending: scene.pending } : {}),
-  });
-  if (new TextEncoder().encode(text).length > MAX_SCENE_BYTES) {
-    throw new HttpError(413, "Drawing is too large to save");
-  }
-  return text;
-};
-
 // -----------------------------------------------------------------------------
 // access
 // -----------------------------------------------------------------------------
+
+const DRAWING_META_COLUMNS =
+  "d.id, d.name, d.folder_id, d.owner, d.created_at, d.updated_at, d.updated_by";
 
 /** a drawing is shared with `user` directly or through its folder */
 const SHARED_DRAWING = `EXISTS (
@@ -114,9 +99,16 @@ const SHARED_DRAWING = `EXISTS (
   )
 )`;
 
-export const getDrawing = async (env: Env, user: string, id: string) => {
+export const getDrawing = async (
+  env: Env,
+  user: string,
+  id: string,
+  opts: { withData?: boolean } = {},
+) => {
   const row = await env.DB.prepare(
-    `SELECT d.* FROM drawings d WHERE d.id = ?2 AND (d.owner = ?1 OR ${SHARED_DRAWING})`,
+    `SELECT ${DRAWING_META_COLUMNS}${
+      opts.withData ? ", d.data" : ""
+    } FROM drawings d WHERE d.id = ?2 AND (d.owner = ?1 OR ${SHARED_DRAWING})`,
   )
     .bind(user, id)
     .first<Row>();
@@ -218,9 +210,6 @@ export const deleteFolder = async (env: Env, user: string, id: string) => {
 // drawings
 // -----------------------------------------------------------------------------
 
-const DRAWING_META_COLUMNS =
-  "d.id, d.name, d.folder_id, d.owner, d.created_at, d.updated_at, d.updated_by";
-
 export const listOwnDrawings = async (env: Env, user: string) => {
   const { results } = await env.DB.prepare(
     `SELECT ${DRAWING_META_COLUMNS} FROM drawings d WHERE d.owner = ? ORDER BY d.updated_at DESC`,
@@ -267,6 +256,7 @@ export const createDrawing = async (
     owner = folder.meta.owner;
     folderId = folder.meta.id;
   }
+  const scene = await encodeScene(input.data ?? { elements: [], appState: {} });
   const now = Date.now();
   const drawing: DrawingMeta = {
     id: crypto.randomUUID(),
@@ -278,14 +268,16 @@ export const createDrawing = async (
     updatedBy: actor,
   };
   await env.DB.prepare(
-    "INSERT INTO drawings (id, owner, folder_id, name, data, created_at, updated_at, updated_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    "INSERT INTO drawings (id, owner, folder_id, name, data, element_count, search_text, created_at, updated_at, updated_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
   )
     .bind(
       drawing.id,
       owner,
       folderId,
       drawing.name,
-      sceneToText(input.data ?? { elements: [], appState: {} }),
+      scene.bytes,
+      scene.elementCount,
+      scene.searchText,
       now,
       now,
       actor,
@@ -295,12 +287,10 @@ export const createDrawing = async (
 };
 
 export const readDrawing = async (env: Env, user: string, id: string) => {
-  const { row, meta, access } = await getDrawing(env, user, id);
-  return {
-    ...meta,
-    access,
-    data: JSON.parse(row.data as string) as Scene,
-  };
+  const { row, meta, access } = await getDrawing(env, user, id, {
+    withData: true,
+  });
+  return { ...meta, access, data: await decodeScene(row.data) };
 };
 
 export const updateDrawing = async (
@@ -311,6 +301,8 @@ export const updateDrawing = async (
     name?: unknown;
     folderId?: unknown;
     data?: unknown;
+    /** a scene already checked and zipped (the app's gzipped upload) */
+    stored?: StoredScene;
     /** saves only if nobody saved since this version; 409 otherwise */
     baseUpdatedAt?: unknown;
   },
@@ -338,9 +330,12 @@ export const updateDrawing = async (
     sets.push("folder_id = ?");
     values.push(folderId);
   }
-  if (patch.data !== undefined) {
-    sets.push("data = ?");
-    values.push(sceneToText(patch.data));
+  const stored =
+    patch.stored ??
+    (patch.data !== undefined ? await encodeScene(patch.data) : null);
+  if (stored) {
+    sets.push("data = ?", "element_count = ?", "search_text = ?");
+    values.push(stored.bytes, stored.elementCount, stored.searchText);
   }
   if (!sets.length) {
     throw new HttpError(400, "Nothing to update");
@@ -366,12 +361,8 @@ export const updateDrawing = async (
     .run();
   if (!result.meta.changes) {
     if (typeof patch.baseUpdatedAt === "number") {
-      // someone else saved first: send back what they saved to merge with
-      throw new HttpError(
-        409,
-        "The drawing changed",
-        await readDrawing(env, user, id),
-      );
+      // someone else saved first; the app fetches theirs to merge with
+      throw new HttpError(409, "The drawing changed");
     }
     throw new HttpError(404, "Drawing not found");
   }
@@ -650,7 +641,7 @@ export const saveWithSnapshot = async (
   actor: string,
 ) => {
   await getDrawing(env, user, id);
-  const text = sceneToText(data);
+  const scene = await encodeScene(data);
   const now = Math.max(Date.now(), baseUpdatedAt + 1);
   const [, update] = await env.DB.batch([
     env.DB.prepare(
@@ -658,8 +649,16 @@ export const saveWithSnapshot = async (
        SELECT id, data, ?3, ?4 FROM drawings WHERE id = ?1 AND updated_at = ?2`,
     ).bind(id, baseUpdatedAt, now, actor),
     env.DB.prepare(
-      "UPDATE drawings SET data = ?, updated_at = ?, updated_by = ? WHERE id = ? AND updated_at = ?",
-    ).bind(text, now, actor, id, baseUpdatedAt),
+      "UPDATE drawings SET data = ?, element_count = ?, search_text = ?, updated_at = ?, updated_by = ? WHERE id = ? AND updated_at = ?",
+    ).bind(
+      scene.bytes,
+      scene.elementCount,
+      scene.searchText,
+      now,
+      actor,
+      id,
+      baseUpdatedAt,
+    ),
     env.DB.prepare(
       `DELETE FROM drawing_versions WHERE drawing_id = ?1 AND id NOT IN (
         SELECT id FROM drawing_versions WHERE drawing_id = ?1 ORDER BY id DESC LIMIT ${KEPT_VERSIONS}
@@ -679,14 +678,14 @@ export const popSnapshot = async (env: Env, user: string, id: string) => {
     "SELECT id, data, created_at FROM drawing_versions WHERE drawing_id = ? ORDER BY id DESC LIMIT 1",
   )
     .bind(id)
-    .first<{ id: number; data: string; created_at: number }>();
+    .first<{ id: number; data: unknown; created_at: number }>();
   if (!row) {
     return null;
   }
   await env.DB.prepare("DELETE FROM drawing_versions WHERE id = ?")
     .bind(row.id)
     .run();
-  return { data: JSON.parse(row.data) as Scene, createdAt: row.created_at };
+  return { data: await decodeScene(row.data), createdAt: row.created_at };
 };
 
 // -----------------------------------------------------------------------------
@@ -718,14 +717,14 @@ export const findDrawings = async (
   if (query) {
     values.push(`%${query.replace(/[\\%_]/g, (c) => `\\${c}`)}%`);
     where.push(
-      `(d.name LIKE ?${values.length} ESCAPE '\\' OR d.data LIKE ?${values.length} ESCAPE '\\')`,
+      `(d.name LIKE ?${values.length} ESCAPE '\\' OR d.search_text LIKE ?${values.length} ESCAPE '\\')`,
     );
   }
   values.push(limit);
   const { results } = await env.DB.prepare(
     `SELECT ${DRAWING_META_COLUMNS},
-       json_array_length(d.data, '$.elements') AS element_count
-       ${query ? ", d.data" : ""}
+       d.element_count
+       ${query ? ", d.search_text" : ""}
      FROM drawings d WHERE ${where.join(" AND ")}
      ORDER BY d.updated_at DESC LIMIT ?${values.length}`,
   )
@@ -734,26 +733,19 @@ export const findDrawings = async (
 
   return results.map((row) => {
     let match: string | null = null;
-    if (query && typeof row.data === "string") {
+    const text = row.search_text;
+    if (query && typeof text === "string") {
       // the first text in the drawing that contains the query
-      const lower = query.toLowerCase();
-      try {
-        const scene = JSON.parse(row.data) as Scene;
-        for (const element of scene.elements as any[]) {
-          const text = element?.isDeleted ? null : element?.text;
-          const at =
-            typeof text === "string" ? text.toLowerCase().indexOf(lower) : -1;
-          if (at >= 0) {
-            const flat = text.replace(/\s+/g, " ");
-            match = `…${flat.slice(
-              Math.max(0, at - 20),
-              at + query.length + 20,
-            )}…`;
-            break;
-          }
-        }
-      } catch {
-        // unreadable data: no snippet
+      const at = text.toLowerCase().indexOf(query.toLowerCase());
+      if (at >= 0) {
+        const flat = text
+          .slice(Math.max(0, at - 40), at + query.length + 40)
+          .replace(/\s+/g, " ");
+        const near = flat.toLowerCase().indexOf(query.toLowerCase());
+        match = `…${flat.slice(
+          Math.max(0, near - 20),
+          near + query.length + 20,
+        )}…`;
       }
     }
     return {

@@ -119,7 +119,7 @@ import {
 import { updateStaleImageStatuses } from "./data/FileManager";
 import { FileStatusStore } from "./data/fileStatusStore";
 import {
-  importFromLocalStorage,
+  importFromBrowserStorage,
   importUsernameFromLocalStorage,
 } from "./data/localStorage";
 
@@ -242,7 +242,7 @@ const initializeScene = async (opts: {
   );
   const externalUrlMatch = window.location.hash.match(/^#url=(.*)$/);
 
-  const localDataState = importFromLocalStorage();
+  const localDataState = await importFromBrowserStorage();
 
   let scene: Omit<
     RestoredDataState,
@@ -616,7 +616,7 @@ const ExcalidrawWrapper = () => {
       }
     };
 
-    const syncData = debounce(() => {
+    const syncData = debounce(async () => {
       if (isTestEnv()) {
         return;
       }
@@ -626,7 +626,7 @@ const ExcalidrawWrapper = () => {
       ) {
         // don't sync if local state is newer or identical to browser state
         if (isBrowserStorageStateNewer(STORAGE_KEYS.VERSION_DATA_STATE)) {
-          const localDataState = importFromLocalStorage();
+          const localDataState = await importFromBrowserStorage();
           const username = importUsernameFromLocalStorage();
           if (isSelfHosted) {
             // the local copy another tab saved belongs to its open drawing

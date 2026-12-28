@@ -60,15 +60,29 @@ export type CloudToken = {
 };
 
 export class CloudError extends Error {
-  constructor(
-    public status: number,
-    message: string,
-    /** on 409: the drawing as someone else saved it */
-    public current?: CloudDrawing,
-  ) {
+  constructor(public status: number, message: string) {
     super(message);
   }
 }
+
+const toCloudError = async (response: Response) => {
+  let message = response.statusText;
+  try {
+    const data = await response.json();
+    message = data.error || message;
+  } catch {
+    // not JSON (e.g. the Access sign-in page after the session expired)
+  }
+  return new CloudError(response.status, message);
+};
+
+/** gzips a scene in the browser, so big hand-drawn boards fit the server */
+const gzipJSON = (value: unknown) =>
+  new Response(
+    new Blob([JSON.stringify(value)])
+      .stream()
+      .pipeThrough(new CompressionStream("gzip")),
+  ).blob();
 
 const request = async <T>(
   method: string,
@@ -88,16 +102,7 @@ const request = async <T>(
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
   if (!response.ok) {
-    let message = response.statusText;
-    let current: CloudDrawing | undefined;
-    try {
-      const data = await response.json();
-      message = data.error || message;
-      current = data.current;
-    } catch {
-      // not JSON (e.g. the Access sign-in page after the session expired)
-    }
-    throw new CloudError(response.status, message, current);
+    throw await toCloudError(response);
   }
   return response.json();
 };
@@ -122,12 +127,58 @@ export const cloudApi = {
       "GET",
       "shared",
     ),
-  createDrawing: (input: {
-    name: string;
-    folderId: string | null;
-    data?: CloudScene;
-  }) => request<CloudDrawingMeta>("POST", "drawings", input),
-  getDrawing: (id: string) => request<CloudDrawing>("GET", `drawings/${id}`),
+  /** an empty drawing; its scene goes up with saveScene */
+  createDrawing: (input: { name: string; folderId: string | null }) =>
+    request<CloudDrawingMeta>("POST", "drawings", input),
+  /** the scene comes gzipped (the browser unzips it), the details in a header */
+  getDrawing: async (id: string): Promise<CloudDrawing> => {
+    const response = await fetch(`/api/drawings/${id}/data`, {
+      credentials: "same-origin",
+    });
+    if (!response.ok) {
+      throw await toCloudError(response);
+    }
+    const meta = JSON.parse(
+      decodeURIComponent(response.headers.get("x-drawing") ?? ""),
+    );
+    return { ...meta, data: await response.json() };
+  },
+  /**
+   * Saves a drawing's scene, gzipped. Refused with 409 if someone saved since
+   * `baseUpdatedAt`. With `keepalive` (the page is closing) there's no time
+   * to zip, so it goes as JSON.
+   */
+  saveScene: async (
+    id: string,
+    scene: CloudScene,
+    baseUpdatedAt: number | null,
+    opts?: { keepalive?: boolean },
+  ): Promise<{ ok: true; updatedAt: number; updatedBy: string }> => {
+    const body = opts?.keepalive
+      ? JSON.stringify(scene)
+      : await gzipJSON(scene);
+    const response = await fetch(
+      `/api/drawings/${id}/data${
+        baseUpdatedAt !== null ? `?base=${baseUpdatedAt}` : ""
+      }`,
+      {
+        method: "PUT",
+        credentials: "same-origin",
+        keepalive: opts?.keepalive,
+        headers: {
+          "x-requested-with": "excalidraw",
+          "content-type": opts?.keepalive
+            ? "application/json"
+            : "application/gzip",
+        },
+        body,
+      },
+    );
+    if (!response.ok) {
+      throw await toCloudError(response);
+    }
+    return response.json();
+  },
   getVersion: (id: string) =>
     request<{ updatedAt: number; updatedBy: string | null }>(
       "GET",
@@ -138,8 +189,6 @@ export const cloudApi = {
     patch: {
       name?: string;
       folderId?: string | null;
-      data?: CloudScene;
-      baseUpdatedAt?: number;
     },
     opts?: { keepalive?: boolean },
   ) =>

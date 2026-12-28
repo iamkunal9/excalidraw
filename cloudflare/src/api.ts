@@ -2,6 +2,12 @@
 
 import { HttpError, json, readJSON } from "./http";
 import {
+  acceptGzippedScene,
+  encodeScene,
+  MAX_STORED_SCENE_BYTES,
+  storedValue,
+} from "./scene";
+import {
   createDrawing,
   createFolder,
   createShare,
@@ -18,7 +24,7 @@ import {
   listShares,
   listTokens,
   MAX_FILE_BYTES,
-  MAX_SCENE_BYTES,
+  MAX_JSON_SCENE_BYTES,
   readDrawing,
   renameFolder,
   updateDrawing,
@@ -84,7 +90,7 @@ export const handleApi = async (
     if (!id && method === "POST") {
       const body = await readJSON<Record<string, unknown>>(
         request,
-        MAX_SCENE_BYTES + SMALL,
+        MAX_JSON_SCENE_BYTES + SMALL,
       );
       return json(await createDrawing(env, user, body), 201);
     }
@@ -96,10 +102,60 @@ export const handleApi = async (
     if (id && !sub && method === "GET") {
       return json(await readDrawing(env, user, id));
     }
+    if (id && sub === "data" && method === "GET") {
+      // the scene as stored (gzipped, which the browser unzips), with the
+      // drawing's details in a header so both come from the same read
+      const { row, meta, access } = await getDrawing(env, user, id, {
+        withData: true,
+      });
+      const stored = storedValue(row.data);
+      const headers = new Headers({
+        "content-type": "application/json",
+        "cache-control": "no-store",
+        "x-drawing": encodeURIComponent(JSON.stringify({ ...meta, access })),
+      });
+      if (typeof stored === "string") {
+        return new Response(stored, { headers });
+      }
+      headers.set("content-encoding", "gzip");
+      return new Response(stored, { headers, encodeBody: "manual" });
+    }
+    if (id && sub === "data" && method === "PUT") {
+      // a scene save: gzipped by the app, or JSON when it had no time to zip
+      // (as the page closes)
+      const base = url.searchParams.get("base");
+      const gzipped = (request.headers.get("content-type") ?? "").includes(
+        "gzip",
+      );
+      let stored;
+      if (gzipped) {
+        const length = Number(request.headers.get("content-length") ?? 0);
+        if (length > MAX_STORED_SCENE_BYTES) {
+          throw new HttpError(
+            413,
+            "Drawing is too large to save, even compressed (max 1.9 MB)",
+          );
+        }
+        stored = await acceptGzippedScene(
+          new Uint8Array(await request.arrayBuffer()),
+        );
+      } else {
+        stored = await encodeScene(
+          await readJSON(request, MAX_JSON_SCENE_BYTES + SMALL),
+        );
+      }
+      return json({
+        ok: true,
+        ...(await updateDrawing(env, user, id, {
+          stored,
+          ...(base ? { baseUpdatedAt: Number(base) } : {}),
+        })),
+      });
+    }
     if (id && !sub && method === "PATCH") {
       const body = await readJSON<Record<string, unknown>>(
         request,
-        MAX_SCENE_BYTES + SMALL,
+        MAX_JSON_SCENE_BYTES + SMALL,
       );
       return json({ ok: true, ...(await updateDrawing(env, user, id, body)) });
     }

@@ -39,7 +39,9 @@ Google.
 ## Limits
 
 - D1 stores at most 2 MB per value, so:
-  - one drawing can be up to about 1.9 MB, not counting its images;
+  - one drawing can be up to about 1.9 MB gzipped, not counting its images.
+    Scenes are stored gzipped (the app zips them before uploading), and pen
+    strokes shrink about 4x, so that's roughly 7–8 MB of drawing;
   - one image can be up to 2 MB. Bigger ones stay in the browser only, and a
     message says so.
 - If two devices edit the same drawing at once, the last save wins.

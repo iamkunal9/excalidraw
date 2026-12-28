@@ -3,10 +3,21 @@ import {
   getDefaultAppState,
 } from "@excalidraw/excalidraw/appState";
 
+import { createStore, get } from "idb-keyval";
+
 import type { ExcalidrawElement } from "@excalidraw/element/types";
 import type { AppState } from "@excalidraw/excalidraw/types";
 
 import { STORAGE_KEYS } from "../app_constants";
+import { isSelfHosted } from "../cloud/api";
+
+/**
+ * Self-hosted, the local copy's elements are kept in IndexedDB: drawings
+ * can be bigger than localStorage's ~5 MB (hand-drawn boards are), and the
+ * server has the real copy anyway.
+ */
+export const sceneStore = createStore("scene-db", "scene-store");
+export const SCENE_ELEMENTS_KEY = "elements";
 
 export const saveUsernameToLocalStorage = (username: string) => {
   try {
@@ -97,4 +108,25 @@ export const getTotalStorageSize = () => {
     console.error(error);
     return 0;
   }
+};
+
+/** the local copy, from IndexedDB when self-hosted (see sceneStore) */
+export const importFromBrowserStorage = async () => {
+  const local = importFromLocalStorage();
+  if (!isSelfHosted) {
+    return local;
+  }
+  try {
+    const elements = await get<ExcalidrawElement[]>(
+      SCENE_ELEMENTS_KEY,
+      sceneStore,
+    );
+    if (Array.isArray(elements)) {
+      return { ...local, elements };
+    }
+  } catch (error: any) {
+    console.error(error);
+  }
+  // not moved to IndexedDB yet: the copy in localStorage
+  return local;
 };

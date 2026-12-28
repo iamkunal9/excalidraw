@@ -13,7 +13,8 @@
  * changed by AI through MCP). Every save says which version it builds on; if
  * someone else saved in between, the server refuses it and sends their
  * version, which is merged with the local one element by element (as live
- * collaboration does) before saving again. An open drawing also checks every
+ * collaboration does) before saving again. Scenes go up and come down
+ * gzipped, so big hand-drawn boards fit. An open drawing also checks every
  * few seconds for someone else's save and merges it in.
  */
 
@@ -364,13 +365,25 @@ const uploadFiles = async (
 const ensureDrawing = (name: string, scene: CloudScene) => {
   if (!creating) {
     creating = cloudApi
-      .createDrawing({ name, folderId: null, data: scene })
-      .then((drawing) => {
+      .createDrawing({ name, folderId: null })
+      .then(async (drawing) => {
+        // the canvas is this drawing from now on, even if the scene doesn't
+        // make it up this time (the next save tries again)
         setCurrentId(drawing.id, drawing.updatedAt);
         const drawings = appJotaiStore.get(drawingsAtom);
         if (drawings) {
           appJotaiStore.set(drawingsAtom, [drawing, ...drawings]);
         }
+        markDirty(drawing.id);
+        const { updatedAt, updatedBy } = await cloudApi.saveScene(
+          drawing.id,
+          scene,
+          drawing.updatedAt,
+        );
+        if (drawing.id === getCurrentId()) {
+          baseVersion = updatedAt;
+        }
+        touchDrawingInList(drawing.id, { updatedAt, updatedBy });
         return drawing.id;
       })
       .finally(() => {
@@ -408,12 +421,11 @@ const runSave = async (api: ExcalidrawImperativeAPI | null) => {
       }
       await uploadFiles(id, elements, files, api);
       if (id) {
-        const { updatedAt, updatedBy } = await cloudApi.updateDrawing(id, {
-          data: scene,
-          ...(id === getCurrentId() && baseVersion !== null
-            ? { baseUpdatedAt: baseVersion }
-            : {}),
-        });
+        const { updatedAt, updatedBy } = await cloudApi.saveScene(
+          id,
+          scene,
+          id === getCurrentId() ? baseVersion : null,
+        );
         if (id === getCurrentId()) {
           baseVersion = updatedAt;
         }
@@ -428,18 +440,19 @@ const runSave = async (api: ExcalidrawImperativeAPI | null) => {
       }
       setStatus({ type: "saved", at: Date.now() });
     } catch (error) {
-      if (
-        error instanceof CloudError &&
-        error.status === 409 &&
-        error.current &&
-        api
-      ) {
+      let failure = error;
+      const id = getCurrentId();
+      if (error instanceof CloudError && error.status === 409 && api && id) {
         // someone else saved first: merge theirs in, which saves again
-        await mergeFromServer(api, error.current);
-        return;
+        try {
+          await mergeFromServer(api, await cloudApi.getDrawing(id));
+          return;
+        } catch (mergeError) {
+          failure = mergeError;
+        }
       }
-      console.error(error);
-      setStatus({ type: "error", message: errorMessage(error) });
+      console.error(failure);
+      setStatus({ type: "error", message: errorMessage(failure) });
     }
   })();
 
@@ -517,14 +530,7 @@ export const flushOnUnload = () => {
   // keepalive requests are capped at 64 KB
   if (JSON.stringify(scene).length < 60_000) {
     cloudApi
-      .updateDrawing(
-        id,
-        {
-          data: scene,
-          ...(baseVersion !== null ? { baseUpdatedAt: baseVersion } : {}),
-        },
-        { keepalive: true },
-      )
+      .saveScene(id, scene, baseVersion, { keepalive: true })
       .then(() => clearDirty(id))
       .catch(() => {});
   }
@@ -751,11 +757,7 @@ export const newDrawing = async (
   await flushSave(api);
   const name = `Untitled ${new Date().toLocaleString()}`;
   const empty = { elements: [], appState: {} };
-  const drawing = await cloudApi.createDrawing({
-    name,
-    folderId,
-    data: empty,
-  });
+  const drawing = await cloudApi.createDrawing({ name, folderId });
   await withSwitch(() => {
     setCurrentId(drawing.id, drawing.updatedAt);
     const scene = sceneFromServer(empty, api.getAppState());
